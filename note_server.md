@@ -7,6 +7,7 @@
 - [硬件平台](#硬件平台)
 - [深度学习基础知识](#深度学习基础知识)
 - [特征点提取和匹配](#特征点提取和匹配)
+- [视觉位置识别（VPR）](#视觉位置识别vpr)
 - [VLN](#vln)
 - [3D-GS](#3d-gs)
 - [3D 场景图](#3d-场景图)
@@ -405,3 +406,47 @@ Vision-Language Navigation。
 - 容器内文件拷到宿主机：`docker cp clip_lora:/path/in/container /tmp/...`（勿用 `docker exec cp` 到容器内 `/tmp` 误以为在宿主机）。
 
 > **来源** · 2026-08-27 · VLSG 推理复现与可视化 · chat: `31e39936-4d25-498c-a9fc-a3c51eaa281d` · workspace: `maoli`
+
+---
+
+## 视觉位置识别（VPR）
+
+> MegaLoc/CosPlace 全局描述子蒸馏、数据采样、检索评测与下游几何验证。
+
+### fixed-old MegaLoc → CosPlace-512 单图蒸馏
+
+- 当前正式计划：`/nfs/home/maoli/.cursor/plans/旧版megaloc单图蒸馏_3b857b91.plan.md`。
+- 教师固定为已复现历史结果的 old MegaLoc；原始输出为 **8448D**。学生采用原生 `CosPlace ResNet101 → GeM → Linear(2048→512) → L2Norm`，输入统一为 RGB `512×512`。
+- 训练目标是单图 descriptor cosine loss：干净图生成 MegaLoc target，经训练集 PCA 投影并归一化为 512D；学生输入使用 HF-Net 风格光度增强。不使用正负样本、pose、relation 或 ranking loss。
+- PCA-512 基本保留 8448D 教师检索能力：Caper 加权 Recall（12,192 个合法 query）从 MegaLoc-8448 的 `81.09/90.68/93.09` 降至 `78.93/89.28/91.65`（R@1/5/10）。
+- 训练进度：
+  - Linear-only：`55.55/68.88/74.17`。
+  - 解冻 layer4 + GeM + Linear：`61.49/74.41/79.05`；最佳 step 48,500，validation target cosine 约 0.680。
+  - layer3 尚未解冻；它会将可训练参数从约 1,601 万增加到约 4,210 万，在当前超市数据分布下存在领域过拟合和灾难性遗忘风险。
+- cart 跨相机人工检查显示：layer4 学生在较大空间范围内，`cos > 0.7` 的匹配基本正确。这支持“512D 路线可行”，但不能据此断言学生已完整恢复 MegaLoc 能力；当前 Recall 仍显著低于 PCA-512 上限。
+
+### 蒸馏数据采样重构
+
+- Caper 采集过程长期在货架之间移动，近距离纯货架图像数量过多且高度重复。单图等权训练会让这类样本反复贡献相似梯度，浪费训练步数，并把模型推向狭窄的商品纹理分布。
+- MegaLoc `cos > 0.5` 的高置信结果中，几乎没有只包含近距离货架、缺少其他环境结构的图像；后续应提高真正有下游价值样本的权重：
+  1. VPR 检索后，通过局部特征匹配和 PnP 校验的图像；
+  2. MegaLoc `cos > 0.4` 且包含通道、端头、转角、入口或开阔区域的图像；
+  3. 跨相机、跨光照、模糊等有真实变化且仍可验证的图像。
+- 初始 batch 场景配额：
+  - 20%：纯货架近景；
+  - 35%：通道、货架端头和转角；
+  - 25%：开阔区域、入口等大空间；
+  - 20%：外部通用室内外数据。
+- 不应把纯货架和困难图像全部删除：应按时间/距离降采样，或在 MegaLoc PCA-512 空间聚类后保留少量代表样本。否则模型在这些场景上没有约束，且容易只学习“容易匹配”的样本。
+- 单图蒸馏只模仿每张图的教师 descriptor；少训练某类图像并不能主动把其匹配分数压低。若要明确抑制纯货架误闭环，仍需 negative/ranking 监督、场景过滤器或下游 PnP 拒绝机制。
+
+### 评测集与 HF-Net 数据
+
+- 主要任务评测应改为下游闭环指标：query 的 Top-K 中只要存在一张能够完成局部特征匹配并通过 PnP 的 database 图像，即视为 Recall@K 命中；同时统计阈值下 precision、recall 和 PnP 成功率。
+- 训练、验证、测试必须先按 store、路线、日期和相机隔离，再挖掘 PnP 配对；固定局部特征、matcher、PnP 参数及 query/database 清单，避免数据泄漏和评测标准漂移。
+- 同时保留三套验证视角：原始自然分布、PnP 成功导向的任务集、非超市场景 OOD 集。
+- HF-Net 的蒸馏训练约使用 22.2 万张图（约 18.5 万 Google Landmarks + 3.7 万 BDD dawn/night）。其组织方式是每张图片对应同名的离线 `global_descriptor.npz`，训练阶段不需要位姿或图对；原实现仅随机留出 192 张 validation，不适合作为本项目的严格跨场景测试方案。
+- 可以将 HF-Net 的大规模混合图像并入训练，以降低解冻 layer3 后的超市领域过拟合，但不能复用原 NetVLAD targets：必须用 fixed-old MegaLoc 重新导出 512×512 targets，并投影到统一的 PCA-512 坐标系。
+- 加入大量新场景后需要控制数据源采样比例，避免通用数据淹没 Caper；还应比较“沿用现有 PCA”和“用混合训练集重新拟合 PCA”两种方案在 Caper、cart 与 OOD 数据上的理论上限。
+
+> **来源** · 2026-11-14 · MegaLoc 蒸馏采样重构 · chat: `4fc204c1-cab7-447d-bad0-58caa89e83c9` · workspace: `maoli`
