@@ -49,12 +49,17 @@
   - [建图同步与 LiDAR 时间对齐](#建图同步与-lidar-时间对齐)
   - [ROVIO LiDAR Jacobian、信息矩阵与虚拟量测](#rovio-lidar-jacobian信息矩阵与虚拟量测)
   - [Map Tracking 虚拟 database 帧](#map-tracking-虚拟-database-帧)
+  - [DataSource 中转站与 message-flow](#datasource-中转站与-message-flow)
   - [unitree project](#unitree-project)
 - [ROS2](#ros2)
   - [软件层次](#软件层次)
   - [ROS-free 算法边界](#ros-free-算法边界)
   - [tnros_comm 与 CycloneDDS](#tnros_comm-与-cyclonedds)
   - [部署选择](#部署选择)
+- [依赖库](#依赖库)
+  - [GitVersion 与依赖版本](#gitversion-与依赖版本)
+- [硬件环境](#硬件环境)
+  - [rob_slam_foxy](#rob_slam_foxy)
 - [Docker](#docker)
   - [用 Docker 修复宿主机目录所有权](#用-docker-修复宿主机目录所有权)
   - [docker run](#docker-run)
@@ -1341,6 +1346,76 @@ descriptor brutal-force，因此也不使用该阈值。
 
 > **来源** · 2026-10-26 · Map Tracking 虚拟帧 · chat: `未找到` · workspace: `rob_slam-research`
 
+### DataSource 中转站与 message-flow
+
+`rovioli::DataSource` 只做一件事：把任意输入统一成标准 `vio::*Measurement`，再转发给已注册的回调。它不解析业务、不跑滤波。
+
+- **外部模块**（如 `TnrosViolocDataSource`）继承 `DataSource`，重写 `startStreaming()` / `shutdown()` / `allDataStreamed()` / `getDatasetName()`，自行订阅 ROS/TNROS 消息并转换格式。
+- **下游模块**不关心输入来源，只订阅 message-flow 上的标准 topic（`IMU_MEASUREMENTS` 等）。
+- localization 调用链：`LocalizationPipeline` → `rovioli::DataSourceFlow` → `TnrosViolocDataSource`。
+
+```text
+ROS/TNROS msg
+  → 子类 startStreaming() 里创建的 subscription callback
+  → 校验、时间处理、convertImuSample → vio::ImuMeasurement::Ptr
+  → invokeImuCallbacks(measurement)
+  → 已注册的 message-flow publisher
+  → 各订阅者的投递队列 → RovioFlow 等
+```
+
+#### 三个阶段
+
+1. **构造期（注册）**：`LocalizationPipeline` 构造时创建 `DataSourceFlow`，调用 `attachToMessageFlow(flow)`。它对每种传感器执行
+   `datasource_->registerImuCallback(flow->registerPublisher<IMU_MEASUREMENTS>())`。此时没有任何数据，只是把 publisher 存进 DataSource 的回调列表。
+2. **启动期**：`LocalizationPipeline::start()` → `DataSourceFlow::startStreaming()` → 虚函数 `TnrosViolocDataSource::startStreaming()`，创建 ROS subscription。mapping 侧 `slam_node` 的 `DataSourceFlow` 结构相同，只多一行 log；localization 用的是 rovioli 这份。
+3. **运行期**：subscription callback 转换消息后调用 `invokeImuCallbacks(measurement)`，由回调列表逐个 publish 出去。
+
+#### `DECLARE_SENSOR_CALLBACK` 宏（以 Imu 为例）
+
+`DECLARE_SENSOR_CALLBACK(Imu, vio::ImuMeasurement::Ptr)` 在 `CallbackManager` 中展开为：
+
+```cpp
+public:
+  typedef std::function<void(vio::ImuMeasurement::Ptr)> ImuCallback;
+
+  void registerImuCallback(const ImuCallback& cb) {
+    CHECK(cb);
+    Imu_callbacks_.emplace_back(cb);
+  }
+
+  void invokeImuCallbacks(const vio::ImuMeasurement::Ptr& measurement) const {
+    for (const ImuCallback& callback : Imu_callbacks_) {
+      callback(measurement);
+    }
+  }
+
+private:
+  std::vector<ImuCallback> Imu_callbacks_;
+```
+
+- `register*Callback` 由下游调用，`invoke*Callbacks` 由具体 DataSource 调用。
+- Image / Odometry / Lidar / LocalizationResult 套用同一模板，只换名字和类型。
+- `DataSource` 继承 `CallbackManager`，所以子类可直接调用 `invokeImuCallbacks`。
+
+#### 容易说错的细节
+
+- `registerPublisher<Topic>()` 返回的是 `std::function<void(const Msg&)>`，内部把消息**放入各订阅者的投递队列**，不是同步调用订阅者的处理函数。
+- `invoke*Callbacks` 在 ROS subscription 线程里**同步**遍历回调，只负责入队。
+- `attachToMessageFlow` 不发数据，只做注册。
+- 订阅注册的 topic 集合因场景而异：mapping 的 `DataSourceFlow` 额外注册了 6DoF 约束、回环约束、点云地图等，odometry 用 `ODOMETRY_ESTIMATES`；localization 用 `ODOMETRY_MEASUREMENTS` 和 `LOCALIZATION_RESULT`。
+- IMU 输入有两条路径，由 `violoc_use_dual_timestamp_imu` 选择：`DualTimeImu` 和 `sensor_msgs::Imu`。两者最后都走 `invokeImuCallbacks`。
+- `violoc_zero_initial_timestamps` 开启时，用 `shiftByFirstTimestamp` 把时间轴平移到零起点，早于首帧的样本丢弃。
+
+**关键路径**
+
+- `applications/rovioli/include/rovioli/datasource.h`
+- `applications/rovioli/include/rovioli/datasource-flow.h`
+- `applications/rovioli/src/localization-pipeline.cc`
+- `applications/rob_slam_loc/src/io/tnros_violoc_data_source.cc`
+- `common/message-flow/include/message-flow/message-flow-inl.h`
+
+> **来源** · 2026-11-18 · DataSource 中转站与回调注册 · chat: `63b57775-ff5b-4720-98d0-812136649a3e` · workspace: `rob_slam-research`
+
 ### unitree project
 
 **工程上下文**：`maplab_ws` + `dog-violoc.launch`，标定 `d435i.yaml`，IMU topic `/camera/imu`，相机 `/camera/infra1/image_rect_raw`。
@@ -1569,6 +1644,36 @@ CycloneDDS API，就必须自行兼容 ROS2 topic/type naming、序列化和 QoS
 
 ---
 
+## 硬件环境
+
+> 宿主机与常用 Docker 容器内的 GPU 推理栈、CUDA/TensorRT 等版本速查（SLAM build / 定位环境）。
+
+### rob_slam_foxy
+
+SLAM build / 定位默认容器：`rob_slam_foxy`。当前容器内 **TensorRT 8.5.3**（CUDA 11.8），各来源一致：
+
+| 来源 | 版本 |
+|------|------|
+| 头文件 `NvInferVersion.h` | 8.5.3（`NV_TENSORRT_MAJOR/MINOR/PATCH` = 8 / 5 / 3，build 1） |
+| `trtexec` | TensorRT v8503 |
+| apt 包 | `libnvinfer8` 等为 `8.5.3-1+cuda11.8` |
+| 运行时库 | `/usr/lib/x86_64-linux-gnu/libnvinfer.so.8.5.3` |
+
+仓库 `tensorrt_compat.h` 将 **≥ 8.5** 归为 **Modern**（tensor I/O API）路径，与容器内 8.5.3 一致。
+
+宿主机或容器内快速自查：
+
+```bash
+docker exec -u 1000:1000 rob_slam_foxy bash -lc \
+  'grep -E "NV_TENSORRT_(MAJOR|MINOR|PATCH)" /usr/include/x86_64-linux-gnu/NvInferVersion.h'
+docker exec -u 1000:1000 rob_slam_foxy bash -lc \
+  '/usr/src/tensorrt/bin/trtexec 2>&1 | head -1'
+```
+
+> **来源** · 2026-11-19 · rob_slam_foxy TensorRT 版本 · chat: `62e0eebc-4806-4950-a3e0-2a9a1b8d0b06` · workspace: `notebook`
+
+---
+
 ## Docker
 
 > 常用的权限、目录挂载、RViz 显示和 GPU 选择参数。
@@ -1776,3 +1881,18 @@ if (flag.compare_exchange_strong(expected, true)) {
   实际输出、源码对应关系和可观性限制。
 
 > **来源** · 2026-10-29 · 足式里程计笔记入口 · chat: `未找到` · workspace: `serow_ws`
+
+---
+
+## 依赖库
+
+> 记录依赖组件的版本生成、发布与引用关系。
+
+### GitVersion 与依赖版本
+
+- `GitVersion.yml` 的 `next-version` 是没有更合适版本来源时的版本基准，不代表最终发布版本一定等于该值。
+- 当前提交历史中可达的 Git tag 是更明确的版本来源。GitVersion 会综合 tag、`next-version`、分支类型及递增规则计算版本；tag 不会修改配置文件，也不是简单永久替换 `next-version`。
+- CI 使用 GitVersion 计算出的 SemVer 构建并发布组件到 Artifactory。只有创建 tag 且 CI 成功发布后，依赖方才能稳定引用相应制品版本。
+- 依赖方 `build.py` 中的 `baseRevision` 指向已发布的组件版本，例如 `Common 1.0.82`；它与组件内部使用的上游源码版本可能不同，例如 Protobuf 源码版本 `3.12.3`。
+
+> **来源** · 2026-11-02 · GitVersion 依赖版本关系 · chat: `未找到` · workspace: `rob_thirdparty`
