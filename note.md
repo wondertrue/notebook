@@ -30,6 +30,8 @@
 - [3D-GS](#3d-gs)
   - [表示与渲染](#表示与渲染)
   - [训练](#训练)
+  - [FastGS](#fastgs)
+  - [gsplat](#gsplat)
   - [笔记](#笔记-4)
 - [建图和定位](#建图和定位)
   - [GOReloc](#goreloc)
@@ -442,6 +444,42 @@ H × [forward_m, lateral_m, yaw_rad]
 ### 表示与渲染
 
 ### 训练
+
+### FastGS
+
+- [FastGS](https://github.com/fastgs/FastGS) 是 CVPR 2026 工作
+  *FastGS: Training 3D Gaussian Splatting in 100 Seconds* 的官方实现，目标是
+  **缩短 3DGS 训练时间**，不是一个通用渲染 API。
+- 核心方法：
+  - **VCD（Multi-View Consistent Densification）**：根据 Gaussian 是否在多个
+    视角的高重建误差区域持续出现，决定是否 clone/split，避免无效增密。
+  - **VCP（Multi-View Consistent Pruning）**：根据 Gaussian 对多视角重建质量的
+    实际贡献剪枝，尽量删除冗余 primitive 而不损失画质。
+  - **CB（Compact Box）**：缩小投影 Gaussian 的有效支持区域，减少无贡献的
+    Gaussian–tile pair，加速 rasterization。
+- 论文报告：RTX 4090 上单场景约 100 秒；Mip-NeRF 360 相对 DashGaussian
+  训练加速约 3.29 倍，Deep Blending 相对原始 3DGS 约 15.45 倍，同时保持相近
+  渲染质量。该数字依赖数据集、硬件和配置，不应视为所有场景的固定速度。
+- 官方代码基于 PyTorch 和自定义 CUDA 扩展；论文质量建议 24 GB VRAM、
+  Compute Capability 7.0 以上，需匹配 PyTorch、`nvcc` 与 C++ 编译器版本。
+
+### gsplat
+
+- [gsplat](https://github.com/nerfstudio-project/gsplat) 是 Nerfstudio 社区维护的
+  **CUDA 加速、可微分 Gaussian rasterization 库**，提供 Python/PyTorch API；
+  它是基础设施，不是 FastGS 这类完整训练算法。
+- 核心接口 `gsplat.rasterization(...)` 接收 Gaussian 的位置、旋转、尺度、
+  opacity、颜色以及相机外参/内参，输出渲染颜色、alpha 和中间信息。
+- 相比原始 `diff-gaussian-rasterization`，项目报告在复现原始 3DGS 时最高可减少
+  约 4 倍训练显存、缩短约 15% 训练时间；还支持 batch、深度/N-D feature
+  渲染、sparse gradient、多 GPU 分布式 rasterization、抗锯齿及大场景渲染。
+- 安装前需先配置兼容的 PyTorch/CUDA；`pip install gsplat` 默认在首次运行时
+  JIT 编译 CUDA 代码，也可从源码安装。
+- **二者关系**：FastGS 主要优化训练阶段的增密、剪枝与有效 tile 范围；
+  gsplat 提供通用 rasterizer 和训练基础组件。两者定位互补但并非同一项目，
+  将 FastGS 策略迁移到 gsplat 需要单独适配，不能直接通过切换包名获得。
+
+> **来源** · 2026-12-01 · FastGS 与 gsplat 速记 · chat: `8ff1f485-634f-4d68-8b26-052d0b58bd61` · workspace: `maoli`
 
 ### 笔记
 
