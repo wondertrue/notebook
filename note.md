@@ -52,6 +52,7 @@
   - [ROVIO LiDAR Jacobian、信息矩阵与虚拟量测](#rovio-lidar-jacobian信息矩阵与虚拟量测)
   - [Map Tracking 虚拟 database 帧](#map-tracking-虚拟-database-帧)
   - [DataSource 中转站与 message-flow](#datasource-中转站与-message-flow)
+  - [glog 到 tn_logger](#glog-到-tn_logger)
   - [unitree project](#unitree-project)
 - [ROS2](#ros2)
   - [软件层次](#软件层次)
@@ -1453,6 +1454,49 @@ private:
 - `common/message-flow/include/message-flow/message-flow-inl.h`
 
 > **来源** · 2026-11-18 · DataSource 中转站与回调注册 · chat: `63b57775-ff5b-4720-98d0-812136649a3e` · workspace: `rob_slam-research`
+
+### glog 到 tn_logger
+
+`LOG(INFO)` 的正文由 glog 拼好，落盘不走 `TN_LOG` 宏。glog 自己的行前缀被丢掉，`tn_logger` 再套自己的头。本机 glog 是 0.3.5（`/usr/include/glog/logging.h`）。
+
+```mermaid
+flowchart TD
+    A["LOG(INFO) << a << b"] --> B["glog LogMessage 流<br/>拼出正文"]
+    B --> C["glog 生成前缀<br/>I时间 线程 file:line"]
+    C --> D["送 sink 前剥掉前缀和换行"]
+    D --> E["GlogToTnSink::send"]
+    E --> F["级别映射<br/>INFO 保持 Info"]
+    F --> G["ForwardBridgedGlogMessage"]
+    G --> H["tn_logger 默认 sink<br/>再加自己的头并写文件/控制台"]
+
+    N["glog stderr / *.INFO 文件"] -.->|已关闭| X["不写出"]
+    C -.-> N
+
+    T["TN_LOG(INFO) << a << b"] --> U["tn_logger 自己的流拼正文"]
+    U --> H
+```
+
+最终一行大致是：
+
+```text
+INFO|日期时间|mono|pid|tid|线程名|file.cc|56|<< 后面的正文
+```
+
+结论：
+
+- `send()` 拿到的 `message` 只是 `<<` 后面的正文，不含 `I1202 16:25:00 ... file.cc:56]`，末尾换行也不在里面。桥没有调用 `LogSink::ToString()`，所以这段前缀直接丢弃。
+- `ForwardBridgedGlogMessage` 把级别、文件名、行号和这段正文交给 `tn_logger` 当前注册的第一个 handler。级别关闭、空指针或空消息时直接返回。不再走 `TN_LOG`，也不会用 `operator<<` 把正文重拼一遍。
+- 两条入口只是「谁来拼正文」不同，写出格式相同。`<< expensive()` 的求值和字符串拼接发生在进入桥之前。
+- glog 自己的 stderr 和 `*.INFO` 文件由 `SilenceGlogNativeOutputs` 关掉。`InitMaplabLogging` 先初始化 `tn_logger`，再 `InitGoogleLogging`，再装这个 sink。
+- `send()` 持有 glog 锁。`thread_local in_send_` 用来挡住 sink 里再 `LOG()` 造成的重入。
+
+实现：
+
+- 桥：`common/maplab-common/src/glog-tn-bridge.cc`
+- sink 写入：`/home/maoli/git/robot/rob_infrastructure/core/logger/src/tn_logger.cpp` 的 `LoggerHelper::ForwardBridgedGlogMessage`（`Message` + `SetPayload`，再调用 `file_handle_vect_` 的第一个 handler）
+- 行格式：同目录 `DefaultFormatter`（`级别|时间|mono|pid|tid|线程名|文件|行|payload`）
+
+> **来源** · 2026-12-02 · LOG(INFO) 到 tn_logger · chat: `479f9037-cd3c-4f7b-950c-50ac7d27bf77` · workspace: `rob_slam-research`
 
 ### unitree project
 
